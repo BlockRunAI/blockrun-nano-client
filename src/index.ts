@@ -320,22 +320,53 @@ type GatewayPayInit = {
 };
 
 /**
+ * The authorization a failed paid request sent, so the caller can reconcile it.
+ * Set on {@link NanoRequestError.payment} when the signed request itself
+ * fails. A failed job poll carries none: the job is the handle, poll it again.
+ */
+export interface SignedPayment {
+  /** The exact `Payment-Signature` header that was sent. */
+  paymentHeader: string;
+  /** EIP-3009 authorization nonce: unique to this signature, never reused. */
+  nonce: string;
+  /** Amount authorized, in USDC atomic units (6 decimals). */
+  amount: bigint;
+  formattedAmount: string;
+  payTo: string;
+  /** CAIP-2 network the authorization was signed for, e.g. `eip155:137`. */
+  network: string;
+  /** Unix seconds after which the authorization can no longer settle. */
+  validBefore: string;
+  /**
+   * Circle Gateway transfer UUID when the server answered with a
+   * `PAYMENT-RESPONSE` header; pass it to `getPaymentStatus()`. Empty when the
+   * response was lost, which is the case a transfer id cannot cover.
+   */
+  transaction: string;
+}
+
+/**
  * Non-2xx response or transport failure from nano.
  *
  * `paymentSigned` tells you whether a payment authorization left this
- * process. When it is `true` the server may still settle it, so check
- * `getPaymentStatus()` / your Gateway balance before retrying by hand.
+ * process. When it is `true` the server may still settle it: `payment` holds
+ * what was signed (nonce, amount, validBefore, and the transfer id when the
+ * server sent one). A retry signs a NEW payment, so reconcile first:
+ * `getPaymentStatus(payment.transaction)` when there is a transfer id,
+ * otherwise your Gateway balance (`getBalances()`).
  */
 export class NanoRequestError extends Error {
+  readonly payment?: SignedPayment;
   constructor(
     message: string,
     readonly status: number,
     readonly body: string,
     readonly paymentSigned: boolean,
-    options?: { cause?: unknown },
+    options?: { cause?: unknown; payment?: SignedPayment },
   ) {
-    super(message, options);
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "NanoRequestError";
+    if (options?.payment) this.payment = options.payment;
   }
 }
 
@@ -794,6 +825,20 @@ export class NanoClient {
     const paymentHeader = Buffer.from(
       JSON.stringify({ ...payload, resource: required.resource, accepted: option }),
     ).toString("base64");
+    const signed = (transaction = ""): SignedPayment => {
+      const auth = (payload as { payload?: { authorization?: { nonce?: unknown; validBefore?: unknown } } }).payload?.authorization;
+      const amount = BigInt(option.amount);
+      return {
+        paymentHeader,
+        nonce: typeof auth?.nonce === "string" ? auth.nonce : "",
+        amount,
+        formattedAmount: formatUnits(amount, 6),
+        payTo: option.payTo,
+        network: option.network,
+        validBefore: auth?.validBefore === undefined ? "" : String(auth.validBefore),
+        transaction,
+      };
+    };
 
     // Phase 2: signed request. Never retried.
     let paid: Response;
@@ -801,22 +846,26 @@ export class NanoClient {
       paid = await send({ "Payment-Signature": paymentHeader });
     } catch (err) {
       throw new NanoRequestError(
-        `Paid request to ${path} failed after signing: ${errMessage(err)}. It may still be charged — check getPaymentStatus()/getBalances() before retrying.`,
-        0, "", true, { cause: err },
+        `Paid request to ${path} failed after signing: ${errMessage(err)}. It may still be charged: err.payment holds the signed authorization; check getBalances() before retrying, because a retry signs a new payment.`,
+        0, "", true, { cause: err, payment: signed() },
       );
     }
-    if (!paid.ok) throw await this.httpError(paid, true, `Paid request to ${path} failed`);
+    const transaction = readPaymentResponse(paid.headers)?.transaction ?? "";
+    if (!paid.ok) throw await this.httpError(paid, true, `Paid request to ${path} failed`, signed(transaction));
     const amount = BigInt(option.amount);
     if (amount > 0n && paid.status !== 202) this.recordSpend(path, amount);
     const text = await paid.text();
     const data = parseJson(text);
     if (data === undefined) {
-      throw new NanoRequestError(`Paid request to ${path} succeeded but returned a non-JSON body (charged).`, paid.status, text.slice(0, 2000), true);
+      throw new NanoRequestError(
+        `Paid request to ${path} succeeded but returned a non-JSON body (charged).`,
+        paid.status, text.slice(0, 2000), true, { payment: signed(transaction) },
+      );
     }
     return {
       data: data as T,
       amount,
-      transaction: readPaymentResponse(paid.headers)?.transaction ?? "",
+      transaction,
       status: paid.status,
       paymentHeader,
     };
@@ -862,7 +911,7 @@ export class NanoClient {
     return option;
   }
 
-  private async httpError(res: Response, paymentSigned: boolean, prefix: string): Promise<NanoRequestError> {
+  private async httpError(res: Response, paymentSigned: boolean, prefix: string, payment?: SignedPayment): Promise<NanoRequestError> {
     const text = await res.text().catch(() => "");
     let detail = text;
     try {
@@ -871,7 +920,7 @@ export class NanoClient {
     } catch {
       // non-JSON body
     }
-    return new NanoRequestError(`${prefix}: HTTP ${res.status}${detail ? ` ${detail.slice(0, 300)}` : ""}`, res.status, text.slice(0, 2000), paymentSigned);
+    return new NanoRequestError(`${prefix}: HTTP ${res.status}${detail ? ` ${detail.slice(0, 300)}` : ""}`, res.status, text.slice(0, 2000), paymentSigned, payment ? { payment } : undefined);
   }
 
   private recordSpend(path: string, microUsdc: bigint): void {

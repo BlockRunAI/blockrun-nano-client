@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Payment safety
+- `NanoRequestError.payment`: when a signed request fails, the error carries what was signed (`paymentHeader`, `nonce`, `amount`, `payTo`, `network`, `validBefore`) and the Circle transfer id when the server sent a `PAYMENT-RESPONSE`. Before this, a lost response left nothing to reconcile with, and the advice to call `getPaymentStatus()` had no id to pass it.
+- README: "a dropped connection cannot double-charge you" now says what it means (the SDK never re-sends a signed request; a retry by hand signs a new payment), and states that `payTo` is checked for shape only and `maxPaymentPerCall` is opt-in. Reported in #18.
+
 ## 0.8.0
 
 Synced `NanoClient` with the live nano.blockrun.ai API and hardened the payment path. Breaking changes are marked **(breaking)**; see "Migrating from 0.7" in the README.
