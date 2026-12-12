@@ -86,9 +86,22 @@ for (const failure of ['503', 'network']) test(`signed request is never retried 
     return quote();
   };
   const c = client();
+  let sent;
+  globalThis.fetch = (inner => async (url, init) => { const s = signatureOf(init); if (s) sent = s; return inner(url, init); })(globalThis.fetch);
   await assert.rejects(c.chat({ model: 'm', messages: [] }), err => {
     assert.ok(err instanceof NanoRequestError);
     assert.equal(err.paymentSigned, true);
+    // Recovery facts: what was signed, so the caller can reconcile before retrying.
+    assert.equal(err.payment.paymentHeader, sent);
+    const auth = JSON.parse(Buffer.from(sent, 'base64').toString()).payload.authorization;
+    assert.equal(err.payment.nonce, auth.nonce);
+    assert.match(err.payment.nonce, /^0x[0-9a-f]{64}$/);
+    assert.equal(err.payment.validBefore, String(auth.validBefore));
+    assert.equal(err.payment.amount, 3000n);
+    assert.equal(err.payment.formattedAmount, '0.003');
+    assert.equal(err.payment.payTo, PAY_TO);
+    assert.equal(err.payment.network, 'eip155:137');
+    assert.equal(err.payment.transaction, '');
     return true;
   });
   assert.equal(calls, 2);
@@ -132,6 +145,10 @@ test('missing chain option is rejected without signing', async () => {
   await assert.rejects(client().chat({ model: 'm', messages: [] }), NanoPaymentRejectedError);
 });
 
+test('unsigned failures carry no payment', async () => {
+  globalThis.fetch = async () => json({ error: 'bad' }, 400);
+  await assert.rejects(client().chat({ model: 'm', messages: [] }), err => err instanceof NanoRequestError && err.paymentSigned === false && err.payment === undefined);
+});
 test('server error bodies are surfaced instead of a bare status', async () => {
   globalThis.fetch = async () => json({ error: 'Unknown model: auto' }, 400);
   await assert.rejects(client().chat({ model: 'auto', messages: [] }), err => {
@@ -229,12 +246,16 @@ test('repeat polls of a settled job are not counted as new charges', async () =>
 });
 
 test('paid 2xx with a non-JSON body: charged, counted, reported as paymentSigned', async () => {
-  globalThis.fetch = async (_, init) => signatureOf(init) ? new Response('OK plain', { status: 200 }) : quote();
+  globalThis.fetch = async (_, init) => signatureOf(init)
+    ? new Response('OK plain', { status: 200, headers: { 'PAYMENT-RESPONSE': b64({ success: true, transaction: 'b2c1e7a0-uuid' }) } })
+    : quote();
   const c = client();
   await assert.rejects(c.call('/api/v1/rpc/ethereum', { method: 'POST', body: {} }), err => {
     assert.ok(err instanceof NanoRequestError);
     assert.equal(err.paymentSigned, true);
     assert.equal(err.body, 'OK plain');
+    // The transfer id the server sent is kept, so getPaymentStatus() can track it.
+    assert.equal(err.payment.transaction, 'b2c1e7a0-uuid');
     return true;
   });
   assert.equal(c.getSpending().total_micro_usdc, 3000);

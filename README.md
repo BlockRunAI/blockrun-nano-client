@@ -173,7 +173,9 @@ Every paid call is two requests: an unpaid request that returns a `402` quote, t
 - `payTo` is a valid non-zero address and `amount` is a non-negative integer,
 - `amount` is at or below `maxPaymentPerCall` (when set).
 
-A failed check throws `NanoPaymentRejectedError` and nothing is signed. Transient failures of the **unpaid** request are retried (`maxRetries`). The **signed** request is never retried, so a dropped connection cannot double-charge you.
+A failed check throws `NanoPaymentRejectedError` and nothing is signed. `payTo` is the address the server quotes; the SDK checks its shape, not who owns it, so point `baseUrl` only at a server you trust. `maxPaymentPerCall` is off unless you set it, and it is the only amount ceiling: set it in production.
+
+Transient failures of the **unpaid** request are retried (`maxRetries`). The **signed** request is never retried, so the SDK never pays twice for one call. A retry you make by hand after a failed signed request signs a **new** payment, so reconcile first (see Errors).
 
 Custom spend policy: register Circle lifecycle hooks on `client.paymentScheme`; they run before every NanoClient signature.
 
@@ -197,9 +199,12 @@ try {
     err.status;          // HTTP status (0 = network failure)
     err.body;            // server response body
     err.paymentSigned;   // true → an authorization was sent; it may still settle. Check before retrying.
+    err.payment;         // when paymentSigned: what was signed (see below)
   }
 }
 ```
+
+When a signed request fails, `err.payment` holds what was signed: `paymentHeader`, `nonce`, `amount` / `formattedAmount`, `payTo`, `network`, `validBefore`, and `transaction`, the Circle transfer id when the server sent one. With a transfer id, `getPaymentStatus(err.payment.transaction)` tracks it. When the response was lost there is no transfer id: compare `getBalances()` before retrying, because a retry signs a new payment. The authorization can settle until `validBefore` (Unix seconds).
 
 ---
 
@@ -486,7 +491,7 @@ CLIENT_PRIVATE_KEY=0x... pnpm exec tsx examples/e2e-test.ts
 - **RPC** — provide your own Alchemy / QuickNode key for production traffic
 - **Balance monitoring** — `await client.getBalances()` and alert when `gateway.available` drops below your threshold
 - **Spending cap** — set `maxPaymentPerCall` so a bad quote or misconfigured `baseUrl` cannot drain your Gateway balance
-- **Retries** — `maxRetries: 2` retries the unpaid quote request only; on `NanoRequestError.paymentSigned === true`, check `getPaymentStatus()` before retrying by hand
+- **Retries** — `maxRetries: 2` retries the unpaid quote request only; on `NanoRequestError.paymentSigned === true`, reconcile `err.payment` (`getPaymentStatus(err.payment.transaction)` when it has a transfer id, `getBalances()` otherwise) before retrying by hand
 - **Reconciliation** — trust `client.getBalances()` per chain over reading the chain yourself
 
 ## Documentation
