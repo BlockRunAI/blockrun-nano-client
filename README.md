@@ -153,7 +153,9 @@ const client = new NanoClient({
   chain: "polygon",                                       // required
   baseUrl: "https://nano.blockrun.ai",                    // default
   rpcUrl: "https://polygon-mainnet.g.alchemy.com/v2/KEY", // optional override
-  maxPaymentPerCall: "0.50",                              // optional per-call signing cap (USDC); default: no cap
+  maxPaymentPerCall: "0.50",                              // per-call signing cap (USDC); default "500", null = off
+  maxTotalSpend: "20",                                    // optional cap on everything this client signs (USDC); default: none
+  allowedPayTo: [...NANO_PAY_TO_ADDRESSES.polygon!],      // who it may pay; default: BlockRun's nano addresses for `chain`
   timeoutMs: 300_000,                                     // default; music calls take 30-120s
   maxRetries: 2,                                          // default; unpaid quote request only
 });
@@ -170,10 +172,43 @@ constant is also exported for fallback during DNS / CDN incidents.
 Every paid call is two requests: an unpaid request that returns a `402` quote, then the same request with a signed authorization. The SDK checks the quote **before signing**:
 
 - the option is for your `chain` and names Circle's real `GatewayWallet` contract,
-- `payTo` is a valid non-zero address and `amount` is a non-negative integer,
-- `amount` is at or below `maxPaymentPerCall` (when set).
+- `payTo` is one of the addresses in `allowedPayTo` (see below),
+- `amount` is a plain non-negative integer, at or below `maxPaymentPerCall`,
+- signing it keeps the client's signed total at or below `maxTotalSpend` (when set).
 
-A failed check throws `NanoPaymentRejectedError` and nothing is signed. `payTo` is the address the server quotes; the SDK checks its shape, not who owns it, so point `baseUrl` only at a server you trust. `maxPaymentPerCall` is off unless you set it, and it is the only amount ceiling: set it in production.
+A failed check throws `NanoPaymentRejectedError` and nothing is signed. `err.code` says which check failed (`pay_to_not_allowed`, `amount_over_cap`, `total_over_cap`, `verifying_contract`, ...), and `err.payTo`, `err.amount` and `err.limit` carry the values.
+
+**Who you pay (`allowedPayTo`).** By default a client signs only to the addresses nano.blockrun.ai quotes, listed per chain in `NANO_PAY_TO_ADDRESSES`:
+
+| Address | Used for |
+|---|---|
+| `0xe9030014F5DAe217d0A152f02A043567b16c1aBf` (`NANO_TREASURY_ADDRESS`) | BlockRun's treasury: every route except prediction markets |
+| `0x6E007731870EDe419CfB31889Cd5C4493CEcb04c` (`NANO_PREDEXON_PAY_TO_ADDRESS`) | `/api/v1/pm/*`: nano settles Predexon's routes straight to this partner wallet |
+
+Both are the same on all 11 chains. A quote that pays anyone else is refused, so a compromised server, a spoofed DNS answer or a wrong `baseUrl` cannot redirect your payment. Base and the testnets have no built-in list (nano does not quote them); a client on one refuses every paid quote until you set `allowedPayTo`. For a self-hosted gateway, or if BlockRun adds an address before this SDK lists it, pass the list yourself. It replaces the default, so spread the defaults to keep them:
+
+```ts
+import { NanoClient, NANO_PAY_TO_ADDRESSES } from "@blockrun/nano-client";
+
+new NanoClient({ chain: "polygon", privateKey, allowedPayTo: ["0xYourGatewayTreasury..."] });               // self-hosted
+new NanoClient({ chain: "polygon", privateKey, allowedPayTo: [...NANO_PAY_TO_ADDRESSES.polygon!, "0xNew..."] }); // extend
+```
+
+`allowedPayTo` must name at least one address; there is no setting that accepts any `payTo`.
+
+**How much you pay (`maxPaymentPerCall`, `maxTotalSpend`).** `maxPaymentPerCall` defaults to **500 USDC** (`DEFAULT_MAX_PAYMENT_PER_CALL`). That sits above the most expensive call nano serves, so no legitimate call is refused by default:
+
+| Route | Highest quote (2026-12-12) |
+|---|---|
+| Modal `sandbox/create`, H100 for the 24h maximum | $216.00 |
+| Chat, `openai/gpt-5.4-pro` / `gpt-5.5-pro` with a full 1.05M-token prompt and 128K output | about $57.27 |
+| Phone number purchase / renewal | $5.00 |
+| Video | up to $3.15 |
+| Speech (up to 40,000 characters) | up to $2.10 |
+
+The default stops one bad quote from taking more than $500. It does not stop a quote that is a few times the real price, so set a cap that fits your workload (most chat calls cost under a cent). `maxPaymentPerCall: null` turns the cap off.
+
+`maxTotalSpend` (off by default) caps the sum of every authorization the client signs, including failed requests that may still settle and async jobs not yet charged. `client.authorizedTotal` shows the running total; `resetSpending()` does not reset it, so a new budget means a new client.
 
 Transient failures of the **unpaid** request are retried (`maxRetries`). The **signed** request is never retried, so the SDK never pays twice for one call. A retry you make by hand after a failed signed request signs a **new** payment, so reconcile first (see Errors).
 
@@ -194,7 +229,7 @@ import { NanoRequestError, NanoPaymentRejectedError } from "@blockrun/nano-clien
 try {
   await client.chat({ model: "openai/gpt-5.6-luna", messages });
 } catch (err) {
-  if (err instanceof NanoPaymentRejectedError) { /* quote refused, nothing signed */ }
+  if (err instanceof NanoPaymentRejectedError) { /* quote refused, nothing signed; err.code says why */ }
   if (err instanceof NanoRequestError) {
     err.status;          // HTTP status (0 = network failure)
     err.body;            // server response body
@@ -490,7 +525,8 @@ CLIENT_PRIVATE_KEY=0x... pnpm exec tsx examples/e2e-test.ts
 - **Key management** — KMS / Vault, not raw `.env`
 - **RPC** — provide your own Alchemy / QuickNode key for production traffic
 - **Balance monitoring** — `await client.getBalances()` and alert when `gateway.available` drops below your threshold
-- **Spending cap** — set `maxPaymentPerCall` so a bad quote or misconfigured `baseUrl` cannot drain your Gateway balance
+- **Spending caps** — the default `maxPaymentPerCall` of 500 USDC only stops absurd quotes; set one that fits your workload, and `maxTotalSpend` for a budget per client
+- **Payment recipients** — keep the default `allowedPayTo` unless you run your own gateway; if a call fails with `code: "pay_to_not_allowed"`, check the address with BlockRun before adding it
 - **Retries** — `maxRetries: 2` retries the unpaid quote request only; on `NanoRequestError.paymentSigned === true`, reconcile `err.payment` (`getPaymentStatus(err.payment.transaction)` when it has a transfer id, `getBalances()` otherwise) before retrying by hand
 - **Reconciliation** — trust `client.getBalances()` per chain over reading the chain yourself
 
@@ -511,6 +547,12 @@ CLIENT_PRIVATE_KEY=0x... pnpm exec tsx examples/e2e-test.ts
 - **Underlying SDK**: [`@circle-fin/x402-batching`](https://www.npmjs.com/package/@circle-fin/x402-batching) (Circle)
 - **Circle Gateway docs**: https://developers.circle.com/gateway
 - **Sister SDK (Python / Base / Solana)**: [`blockrun-llm`](https://pypi.org/project/blockrun-llm/)
+
+## Migrating from 0.8
+
+- `maxPaymentPerCall` now defaults to 500 USDC (it was off). Every route nano serves costs less; if you call something pricier through `call()`, raise it or pass `null`.
+- Quotes are signed only when `payTo` is in `allowedPayTo`, which defaults to BlockRun's nano addresses for your chain. If you point `baseUrl` at your own gateway, or use Base or a testnet chain, pass `allowedPayTo`.
+- `NanoPaymentRejectedError` has a `code` field.
 
 ## Migrating from 0.7
 

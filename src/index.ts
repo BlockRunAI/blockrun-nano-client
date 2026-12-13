@@ -25,7 +25,7 @@ import {
   GATEWAY_DOMAINS,
   type SupportedChainName,
 } from "@circle-fin/x402-batching/client";
-import { formatUnits, isAddress, parseUnits, type Hex } from "viem";
+import { formatUnits, getAddress, isAddress, parseUnits, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 export {
@@ -80,6 +80,67 @@ export const RECOMMENDED_RPC_URLS: Partial<Record<SupportedChainName, string>> =
 };
 
 // =============================================================================
+// Payment recipients (payTo pinning)
+// =============================================================================
+
+/**
+ * BlockRun's treasury. nano.blockrun.ai quotes it as `payTo` on every route
+ * except prediction markets, on all 11 chains (verified from unpaid 402s on
+ * 2026-12-12; it is also `DEFAULT_BASE_TREASURY` in BlockRun's main gateway).
+ */
+export const NANO_TREASURY_ADDRESS = "0xe9030014F5DAe217d0A152f02A043567b16c1aBf" as const;
+
+/**
+ * `payTo` of the Predexon prediction-market routes (`/api/v1/pm/*`). nano
+ * settles those payments straight to this partner wallet, not to the treasury
+ * (verified from unpaid 402s on 2026-12-12; hard-coded in the nano server's
+ * partner registry and listed in BlockRun's `BASE_TREASURIES`).
+ */
+export const NANO_PREDEXON_PAY_TO_ADDRESS = "0x6E007731870EDe419CfB31889Cd5C4493CEcb04c" as const;
+
+const NANO_PAY_TO: readonly `0x${string}`[] = Object.freeze([NANO_TREASURY_ADDRESS, NANO_PREDEXON_PAY_TO_ADDRESS]);
+
+/**
+ * The only addresses a `NanoClient` signs payments to by default, per chain.
+ * A quote whose `payTo` is not listed for the client's chain is refused before
+ * signing, so a compromised or spoofed server cannot redirect a payment.
+ *
+ * Covers the 11 chains nano.blockrun.ai quotes. Chains it does not quote
+ * (Base, testnets) have no entry: a client on one of them refuses every paid
+ * quote until you pass `allowedPayTo`. Spread an entry to extend it:
+ * `allowedPayTo: [...NANO_PAY_TO_ADDRESSES.polygon!, "0x..."]`.
+ */
+export const NANO_PAY_TO_ADDRESSES: Readonly<Partial<Record<SupportedChainName, readonly `0x${string}`[]>>> = Object.freeze({
+  polygon: NANO_PAY_TO,
+  arbitrum: NANO_PAY_TO,
+  optimism: NANO_PAY_TO,
+  unichain: NANO_PAY_TO,
+  avalanche: NANO_PAY_TO,
+  sonic: NANO_PAY_TO,
+  sei: NANO_PAY_TO,
+  worldChain: NANO_PAY_TO,
+  hyperEvm: NANO_PAY_TO,
+  ethereum: NANO_PAY_TO,
+  arc: NANO_PAY_TO,
+});
+
+/**
+ * Default `maxPaymentPerCall`, in USDC.
+ *
+ * The most expensive quote nano.blockrun.ai serves today is $216.00: a Modal
+ * `sandbox/create` on an H100 for the 24h maximum ($9/h, charged upfront). The
+ * next are chat at about $57.27 (`openai/gpt-5.4-pro` / `gpt-5.5-pro` with a
+ * full 1.05M-token prompt and 128K output at $31.50 / $189 per 1M) and phone
+ * number purchase or renewal at $5. Video tops out at $3.15 and speech at $2.10.
+ * (Live 402s, `/api/pricing` and `/.well-known/x402`, 2026-12-12.)
+ *
+ * 500 is about 2.3x the largest, so every legitimate call keeps working with
+ * room for price changes, while one malicious quote cannot take more than
+ * $500. Set a lower cap that fits your workload, or `null` to turn it off.
+ */
+export const DEFAULT_MAX_PAYMENT_PER_CALL = "500";
+
+// =============================================================================
 // Types
 // =============================================================================
 
@@ -94,16 +155,34 @@ export interface NanoClientConfig {
   rpcUrl?: string;
   /**
    * Retries for transient failures of the UNPAID quote request. A request is
-   * never retried once a payment authorization has been signed, so a flaky
-   * network cannot double-charge you. Default 2.
+   * never retried once a payment authorization has been signed, so the SDK
+   * never pays twice for one call. Default 2.
    */
   maxRetries?: number;
   /**
    * Refuse to sign any single payment above this many USDC (decimal string,
-   * e.g. "0.50"). The server quotes the price; without a cap the SDK signs
-   * whatever it quotes. Strongly recommended in production. Default: no cap.
+   * e.g. "0.50"). The server quotes the price, so this is what bounds a bad
+   * quote. Default {@link DEFAULT_MAX_PAYMENT_PER_CALL} ("500"), above the
+   * most expensive legitimate nano call; set a tighter value for your
+   * workload. `null` turns the cap off.
    */
-  maxPaymentPerCall?: string;
+  maxPaymentPerCall?: string | null;
+  /**
+   * Refuse to sign once the authorizations this client has signed would add up
+   * to more than this many USDC. Every signature counts, including those whose
+   * request failed (they may still settle) and async jobs not yet charged.
+   * `resetSpending()` does not reset it; create a new client for a new budget.
+   * Default: no total cap.
+   */
+  maxTotalSpend?: string;
+  /**
+   * Addresses this client may sign payments to. Replaces the default,
+   * {@link NANO_PAY_TO_ADDRESSES} for `chain`. Set it for a self-hosted
+   * gateway, a chain without a default, or an address rotation (spread the
+   * defaults to keep them). Must list at least one address; there is no
+   * "any address" setting.
+   */
+  allowedPayTo?: readonly string[];
   /**
    * Deadline per HTTP request in ms. Music generation is a single 30-120s
    * call, so keep this above 150s. Default 300_000.
@@ -370,11 +449,45 @@ export class NanoRequestError extends Error {
   }
 }
 
-/** The server's quote failed a pre-sign safety check; nothing was signed. */
+/** Which pre-sign check refused a quote. */
+export type NanoPaymentRejectionCode =
+  /** No `GatewayWalletBatched` option for this client's chain. */
+  | "no_matching_option"
+  /** The option names a contract other than Circle's GatewayWallet. */
+  | "verifying_contract"
+  /** `payTo` is not an address, or is the zero address. */
+  | "invalid_pay_to"
+  /** `payTo` is a valid address but not in the client's allowed list. */
+  | "pay_to_not_allowed"
+  /** `amount` is not a non-negative integer. */
+  | "invalid_amount"
+  /** `amount` is above `maxPaymentPerCall`. */
+  | "amount_over_cap"
+  /** Signing would take the client's signed total above `maxTotalSpend`. */
+  | "total_over_cap"
+  /** Any other refusal. */
+  | "invalid_quote";
+
+/**
+ * The server's quote failed a pre-sign safety check; nothing was signed.
+ * `code` says which check; `payTo`, `amount` and `limit` (USDC atomic units)
+ * are set when they apply.
+ */
 export class NanoPaymentRejectedError extends Error {
-  constructor(message: string) {
+  readonly code: NanoPaymentRejectionCode;
+  readonly payTo?: string;
+  readonly amount?: bigint;
+  readonly limit?: bigint;
+  constructor(
+    message: string,
+    details: { code: NanoPaymentRejectionCode; payTo?: string; amount?: bigint; limit?: bigint } = { code: "invalid_quote" },
+  ) {
     super(message);
     this.name = "NanoPaymentRejectedError";
+    this.code = details.code;
+    if (details.payTo !== undefined) this.payTo = details.payTo;
+    if (details.amount !== undefined) this.amount = details.amount;
+    if (details.limit !== undefined) this.limit = details.limit;
   }
 }
 
@@ -409,6 +522,27 @@ function sleep(ms: number): Promise<void> {
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
+/** Parse a USDC decimal string ("0.50") into atomic units, or throw a config error naming `field`. */
+function parseUsdc(field: string, value: unknown): bigint {
+  if (typeof value !== "string" || !/^\d+(\.\d{1,6})?$/.test(value)) {
+    throw new Error(`${field} must be a non-negative USDC amount with at most 6 decimals (e.g. "0.50"); got ${JSON.stringify(value)}.`);
+  }
+  return parseUnits(value, 6);
+}
+
+/** Validate a caller-supplied payTo allowlist; returns checksummed addresses. */
+function parseAllowedPayTo(list: unknown): `0x${string}`[] {
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error("allowedPayTo must be a non-empty array of addresses. There is no setting that allows any payTo.");
+  }
+  return list.map((a: unknown) => {
+    if (typeof a !== "string" || !isAddress(a) || a.toLowerCase() === ZERO_ADDRESS) {
+      throw new Error(`allowedPayTo contains an invalid address: ${JSON.stringify(a)}.`);
+    }
+    return getAddress(a);
+  });
+}
+
 // =============================================================================
 // NanoClient
 // =============================================================================
@@ -430,8 +564,12 @@ export class NanoClient {
   readonly chain: SupportedChainName;
   readonly maxRetries: number;
   readonly timeoutMs: number;
-  /** Per-call signing cap in USDC atomic units, or `undefined` for no cap. */
+  /** Per-call signing cap in USDC atomic units, or `undefined` when turned off with `null`. */
   readonly maxPaymentPerCall: bigint | undefined;
+  /** Cap on {@link authorizedTotal} in USDC atomic units, or `undefined` for none. */
+  readonly maxTotalSpend: bigint | undefined;
+  /** Addresses this client signs payments to (checksummed). Empty = refuses every paid quote. */
+  readonly allowedPayTo: readonly `0x${string}`[];
 
   /** Image generation + editing (`/api/v1/images/*`). */
   readonly images: ImagesHelpers;
@@ -443,6 +581,9 @@ export class NanoClient {
   readonly audio: AudioHelpers;
 
   private readonly createPaymentPayload: CreatePaymentPayload;
+  private readonly allowedPayToKeys: ReadonlySet<string>;
+  /** Signed authorizations plus in-flight reservations, checked against maxTotalSpend. */
+  private _authorized = 0n;
   private _spending: SpendingSummary = {
     total_usd: 0,
     total_micro_usdc: 0,
@@ -463,11 +604,13 @@ export class NanoClient {
     if (!Number.isInteger(this.maxRetries) || this.maxRetries < 0) throw new Error("maxRetries must be a non-negative integer.");
     this.timeoutMs = config.timeoutMs ?? 300_000;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new Error("timeoutMs must be positive and finite.");
-    if (config.maxPaymentPerCall !== undefined && !/^\d+(\.\d{1,6})?$/.test(config.maxPaymentPerCall)) {
-      throw new Error(`maxPaymentPerCall must be a non-negative USDC amount with at most 6 decimals (e.g. "0.50"); got "${config.maxPaymentPerCall}".`);
-    }
-    this.maxPaymentPerCall =
-      config.maxPaymentPerCall !== undefined ? parseUnits(config.maxPaymentPerCall, 6) : undefined;
+    const perCall = config.maxPaymentPerCall === undefined ? DEFAULT_MAX_PAYMENT_PER_CALL : config.maxPaymentPerCall;
+    this.maxPaymentPerCall = perCall === null ? undefined : parseUsdc("maxPaymentPerCall", perCall);
+    this.maxTotalSpend = config.maxTotalSpend === undefined ? undefined : parseUsdc("maxTotalSpend", config.maxTotalSpend);
+    this.allowedPayTo = config.allowedPayTo === undefined
+      ? NANO_PAY_TO_ADDRESSES[config.chain] ?? []
+      : Object.freeze(parseAllowedPayTo(config.allowedPayTo));
+    this.allowedPayToKeys = new Set(this.allowedPayTo.map((a) => a.toLowerCase()));
 
     // The x402 flow runs here (not GatewayClient.pay) so the SDK can refuse a
     // quote before signing, never re-sign on retry, and keep the signed header
@@ -640,7 +783,17 @@ export class NanoClient {
     };
   }
 
-  /** Reset the in-process spending counter. */
+  /**
+   * Sum of every payment authorization this client has signed, in USDC atomic
+   * units: settled calls, signed requests that failed, and async jobs not yet
+   * charged. `maxTotalSpend` is checked against this. Unlike
+   * {@link getSpending}, `resetSpending()` does not clear it.
+   */
+  get authorizedTotal(): bigint {
+    return this._authorized;
+  }
+
+  /** Reset the in-process spending counter. Does not reset {@link authorizedTotal}. */
   resetSpending(): void {
     this._spending = { total_usd: 0, total_micro_usdc: 0, calls: 0, by_endpoint: {} };
   }
@@ -821,13 +974,23 @@ export class NanoClient {
 
     const required = await readPaymentRequired(quote);
     const option = this.selectPaymentOption(required.accepts);
-    const payload = await this.createPaymentPayload(required.x402Version ?? 2, option);
+    const amount = BigInt(option.amount);
+    // Reserve against maxTotalSpend synchronously (no await between check and
+    // increment) so concurrent calls cannot both pass, and release it only if
+    // no signature was produced.
+    this.reserveTotal(amount);
+    let payload: object;
+    try {
+      payload = await this.createPaymentPayload(required.x402Version ?? 2, option);
+    } catch (err) {
+      this._authorized -= amount;
+      throw err;
+    }
     const paymentHeader = Buffer.from(
       JSON.stringify({ ...payload, resource: required.resource, accepted: option }),
     ).toString("base64");
     const signed = (transaction = ""): SignedPayment => {
       const auth = (payload as { payload?: { authorization?: { nonce?: unknown; validBefore?: unknown } } }).payload?.authorization;
-      const amount = BigInt(option.amount);
       return {
         paymentHeader,
         nonce: typeof auth?.nonce === "string" ? auth.nonce : "",
@@ -852,7 +1015,6 @@ export class NanoClient {
     }
     const transaction = readPaymentResponse(paid.headers)?.transaction ?? "";
     if (!paid.ok) throw await this.httpError(paid, true, `Paid request to ${path} failed`, signed(transaction));
-    const amount = BigInt(option.amount);
     if (amount > 0n && paid.status !== 202) this.recordSpend(path, amount);
     const text = await paid.text();
     const data = parseJson(text);
@@ -871,7 +1033,12 @@ export class NanoClient {
     };
   }
 
-  /** Pick this chain's Gateway option and refuse unsafe quotes before signing. */
+  /**
+   * Pick this chain's Gateway option and refuse unsafe quotes before signing:
+   * Circle's real GatewayWallet, a `payTo` in {@link allowedPayTo}, and an
+   * integer amount within `maxPaymentPerCall`. Synchronous, and nothing here
+   * can reach the signer.
+   */
   private selectPaymentOption(accepts: PaymentRequirement[]): PaymentRequirement {
     const config = CHAIN_CONFIGS[this.chain];
     const expectedNetwork = `eip155:${config.chain.id}`;
@@ -886,29 +1053,51 @@ export class NanoClient {
     if (!option) {
       throw new NanoPaymentRejectedError(
         `No Gateway batching option for ${expectedNetwork} (${this.chain}). The seller may not support this chain.`,
+        { code: "no_matching_option" },
       );
     }
     if (option.extra!.verifyingContract!.toLowerCase() !== config.gatewayWallet.toLowerCase()) {
       throw new NanoPaymentRejectedError(
         `Quote names verifyingContract ${option.extra!.verifyingContract}, not Circle's GatewayWallet ${config.gatewayWallet}. Refusing to sign.`,
+        { code: "verifying_contract" },
       );
     }
-    if (!isAddress(option.payTo) || option.payTo.toLowerCase() === ZERO_ADDRESS) {
-      throw new NanoPaymentRejectedError(`Quote has an invalid payTo address: ${option.payTo}. Refusing to sign.`);
+    const payTo = option.payTo;
+    if (typeof payTo !== "string" || !isAddress(payTo) || payTo.toLowerCase() === ZERO_ADDRESS) {
+      throw new NanoPaymentRejectedError(`Quote has an invalid payTo address: ${String(payTo)}. Refusing to sign.`, { code: "invalid_pay_to" });
     }
-    let amount: bigint;
-    try {
-      amount = BigInt(option.amount);
-    } catch {
-      throw new NanoPaymentRejectedError(`Quote has a non-integer amount: ${option.amount}. Refusing to sign.`);
+    if (!this.allowedPayToKeys.has(payTo.toLowerCase())) {
+      const why = this.allowedPayTo.length
+        ? `allowed: ${this.allowedPayTo.join(", ")}`
+        : `there is no built-in payTo list for ${this.chain}`;
+      throw new NanoPaymentRejectedError(
+        `Quote pays ${payTo}, which is not an allowed payTo for ${this.chain} (${why}). Nothing was signed. ` +
+          `If this is your own gateway or a new BlockRun address, pass it in allowedPayTo.`,
+        { code: "pay_to_not_allowed", payTo },
+      );
     }
-    if (amount < 0n) throw new NanoPaymentRejectedError(`Quote has a negative amount. Refusing to sign.`);
+    if (typeof option.amount !== "string" || !/^\d+$/.test(option.amount)) {
+      throw new NanoPaymentRejectedError(`Quote has a non-integer amount: ${String(option.amount)}. Refusing to sign.`, { code: "invalid_amount", payTo });
+    }
+    const amount = BigInt(option.amount);
     if (this.maxPaymentPerCall !== undefined && amount > this.maxPaymentPerCall) {
       throw new NanoPaymentRejectedError(
         `Quoted ${formatUnits(amount, 6)} USDC exceeds maxPaymentPerCall ${formatUnits(this.maxPaymentPerCall, 6)} USDC. Nothing was signed.`,
+        { code: "amount_over_cap", payTo, amount, limit: this.maxPaymentPerCall },
       );
     }
     return option;
+  }
+
+  /** Count `amount` against maxTotalSpend, or refuse. Synchronous on purpose (see x402Fetch). */
+  private reserveTotal(amount: bigint): void {
+    if (this.maxTotalSpend !== undefined && this._authorized + amount > this.maxTotalSpend) {
+      throw new NanoPaymentRejectedError(
+        `Quoted ${formatUnits(amount, 6)} USDC would take this client's signed total to ${formatUnits(this._authorized + amount, 6)} USDC, above maxTotalSpend ${formatUnits(this.maxTotalSpend, 6)} USDC. Nothing was signed.`,
+        { code: "total_over_cap", amount, limit: this.maxTotalSpend },
+      );
+    }
+    this._authorized += amount;
   }
 
   private async httpError(res: Response, paymentSigned: boolean, prefix: string, payment?: SignedPayment): Promise<NanoRequestError> {

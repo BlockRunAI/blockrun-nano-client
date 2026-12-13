@@ -110,17 +110,21 @@ for (const failure of ['503', 'network']) test(`signed request is never retried 
 });
 
 const rejects = [
-  ['quote above maxPaymentPerCall', {}, { maxPaymentPerCall: '0.002' }, /exceeds maxPaymentPerCall/],
-  ['foreign verifyingContract', { extra: { name: 'GatewayWalletBatched', version: '1', verifyingContract: PAY_TO } }, {}, /verifyingContract/],
-  ['zero payTo', { payTo: '0x0000000000000000000000000000000000000000' }, {}, /payTo/],
-  ['non-integer amount', { amount: '1.5' }, {}, /non-integer/],
+  ['quote above maxPaymentPerCall', {}, { maxPaymentPerCall: '0.002' }, /exceeds maxPaymentPerCall/, 'amount_over_cap'],
+  ['foreign verifyingContract', { extra: { name: 'GatewayWalletBatched', version: '1', verifyingContract: PAY_TO } }, {}, /verifyingContract/, 'verifying_contract'],
+  ['zero payTo', { payTo: '0x0000000000000000000000000000000000000000' }, {}, /payTo/, 'invalid_pay_to'],
+  ['non-integer amount', { amount: '1.5' }, {}, /non-integer/, 'invalid_amount'],
+  // BigInt() would read these as 16 and 12; only plain decimal integers are signed.
+  ['hex amount', { amount: '0x10' }, {}, /non-integer/, 'invalid_amount'],
+  ['padded amount', { amount: ' 12 ' }, {}, /non-integer/, 'invalid_amount'],
 ];
-for (const [name, override, cfg, pattern] of rejects) test(`refuses to sign: ${name}`, async () => {
+for (const [name, override, cfg, pattern, code] of rejects) test(`refuses to sign: ${name}`, async () => {
   let calls = 0;
   globalThis.fetch = async () => { calls++; return quote(override); };
   await assert.rejects(client(cfg).chat({ model: 'm', messages: [] }), err => {
     assert.ok(err instanceof NanoPaymentRejectedError);
     assert.match(err.message, pattern);
+    assert.equal(err.code, code);
     return true;
   });
   assert.equal(calls, 1);
