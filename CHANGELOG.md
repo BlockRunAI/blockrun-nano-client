@@ -1,10 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
+
+Fixes the findings of #18: the SDK signed to any `payTo` a server quoted, had no spend ceiling unless you set one, and a failed signed request left nothing to reconcile with. Breaking changes are marked **(breaking)**; see "Migrating from 0.8" in the README.
 
 ### Payment safety
+- **(breaking)** `payTo` is pinned. A quote is signed only when its `payTo` is in `allowedPayTo`, which defaults to the addresses nano.blockrun.ai quotes for your chain (`NANO_PAY_TO_ADDRESSES`): BlockRun's treasury `0xe9030014F5DAe217d0A152f02A043567b16c1aBf` and, for the `/api/v1/pm/*` routes, Predexon's wallet `0x6E007731870EDe419CfB31889Cd5C4493CEcb04c`, on all 11 chains. Any other address is refused before signing with `code: "pay_to_not_allowed"`. Base and testnet chains have no default; pass `allowedPayTo` there and for a self-hosted gateway. There is no "allow any" setting.
+- **(breaking)** `maxPaymentPerCall` defaults to 500 USDC (`DEFAULT_MAX_PAYMENT_PER_CALL`); it used to be off. The most expensive call nano serves is $216 (a 24h H100 Modal sandbox), then about $57.27 (a full-context `gpt-5.4-pro` chat), so no legitimate call is refused. Raise it, or pass `null` to turn it off.
+- New `maxTotalSpend`: refuse to sign once everything this client has signed would exceed a USDC total. It counts failed signed requests and uncharged async jobs, holds under concurrent calls, and is released when a lifecycle hook aborts signing. `client.authorizedTotal` shows the running total.
+- `NanoPaymentRejectedError` has a `code` (`pay_to_not_allowed`, `amount_over_cap`, `total_over_cap`, `verifying_contract`, `invalid_pay_to`, `invalid_amount`, `no_matching_option`) plus `payTo`, `amount` and `limit` when they apply.
+- A quote `amount` must be a plain decimal integer. `BigInt()` also accepted hex (`"0x10"`) and padded strings.
 - `NanoRequestError.payment`: when a signed request fails, the error carries what was signed (`paymentHeader`, `nonce`, `amount`, `payTo`, `network`, `validBefore`) and the Circle transfer id when the server sent a `PAYMENT-RESPONSE`. Before this, a lost response left nothing to reconcile with, and the advice to call `getPaymentStatus()` had no id to pass it.
-- README: "a dropped connection cannot double-charge you" now says what it means (the SDK never re-sends a signed request; a retry by hand signs a new payment), and states that `payTo` is checked for shape only and `maxPaymentPerCall` is opt-in. Reported in #18.
+- README: "a dropped connection cannot double-charge you" now says what it means (the SDK never re-sends a signed request; a retry by hand signs a new payment). Reported in #18.
 
 ## 0.8.0
 

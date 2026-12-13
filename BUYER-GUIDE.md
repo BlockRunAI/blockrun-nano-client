@@ -194,7 +194,7 @@ USDC-native, no slippage, ~13 minutes.
 
 1. **Key management** — KMS / Vault, not raw `.env`
 2. **Balance monitoring** — alert + auto-top-up when `client.getBalances()` drops below your threshold
-3. **Retries + caps** — the SDK retries only the unpaid quote request (`maxRetries`), never a signed one; set `maxPaymentPerCall` so no single quote can exceed your budget
+3. **Retries + caps** — the SDK retries only the unpaid quote request (`maxRetries`), never a signed one. `maxPaymentPerCall` defaults to 500 USDC, which only stops absurd quotes; set one that fits your workload, and `maxTotalSpend` for a per-client budget
 4. **High-frequency agents** — pace requests; one signature = one call
 5. **Reconciliation** — trust `client.getBalances()` per chain over reading the chain yourself
 6. **Settlement tracking** — `client.getPaymentStatus(intentId)` queries Circle's `/v1/x402/transfers/{id}` for the `Received → Batched → Confirmed → Completed` flow
@@ -233,7 +233,13 @@ This is **Circle's contract**, not BlockRun's. It holds buyers' deposited USDC i
 
 `0xe9030014F5DAe217d0A152f02A043567b16c1aBf`
 
-This is **BlockRun's address** that Circle's facilitator settles to during the batch. You'll see it in every 402 challenge's `accepts[i].payTo` field.
+This is **BlockRun's address** that Circle's facilitator settles to during the batch. You'll see it in the 402 challenge's `accepts[i].payTo` field on every route except prediction markets.
+
+Prediction-market routes (`/api/v1/pm/*`) settle to Predexon's partner wallet instead:
+
+`0x6E007731870EDe419CfB31889Cd5C4493CEcb04c`
+
+`NanoClient` signs only to these two addresses by default (`NANO_PAY_TO_ADDRESSES`) and refuses any other `payTo` before signing. Pass `allowedPayTo` for a self-hosted gateway.
 
 ### Settlement status flow
 
